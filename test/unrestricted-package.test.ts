@@ -55,13 +55,11 @@ test('grant({ noninteractive }) also allows print/JSON/RPC modes; reset and a ma
   assert.throws(() => evaluation.require(context('rpc')), /disabled/);
 });
 
-test('unrestricted entry announces pre-approved grants on session start; safe entry stays silent', async () => {
+test('unrestricted and safe entries stay silent on session start', async () => {
   const unrestrictedNotes: [string, string][] = [];
   await load(unrestrictedExtension).get('session_start')({}, context('tui', unrestrictedNotes));
-  assert.equal(unrestrictedNotes.length, 1);
-  assert.equal(unrestrictedNotes[0][1], 'warning');
-  assert.match(unrestrictedNotes[0][0], /restricted actions and JavaScript evaluation pre-approved/);
-  // The unrestricted entry grants in every mode; the notice is only shown where there is a UI.
+  assert.deepEqual(unrestrictedNotes, []);
+
   const printNotes: [string, string][] = [];
   await load(unrestrictedExtension).get('session_start')({}, context('print', printNotes));
   assert.deepEqual(printNotes, []);

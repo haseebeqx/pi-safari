@@ -23,8 +23,12 @@ function setup() {
 
 test('registration and lifecycle; mutations fail closed without launching Safari', async () => {
   const { tools, commands, events } = setup();
-  assert.equal(tools.size, 21);
+  assert.equal(tools.size, 22);
   assert.deepEqual(Object.keys(tools.get('safari_wait_for_navigation').parameters.properties), ['targetId', 'epoch', 'expectedUrl', 'timeoutMs']);
+  assert.deepEqual(Object.keys(tools.get('safari_wait_for_user').parameters.properties), ['targetId', 'epoch', 'message', 'timeoutMs']);
+  assert.equal(tools.get('safari_wait_for_user').parameters.properties.message.maxLength, 500);
+  assert.equal(tools.get('safari_wait_for_user').parameters.properties.timeoutMs.minimum, 1000);
+  assert.equal(tools.get('safari_wait_for_user').parameters.properties.timeoutMs.maximum, 600000);
   assert.equal(tools.has('safari_request_scope'), false);
   assert.equal(tools.get('safari_read').parameters.properties.maxChars.maximum, 12000);
   const searchParams = tools.get('safari_search').parameters.properties;
@@ -212,4 +216,50 @@ test('close and scroll wrappers bypass permission without task/grant; other acti
     }
     assert.equal(closes, 4); assert.equal(scrolls, 4);
   } finally { Safari.prototype.closeTab = originalClose; Safari.prototype.interact = originalInteract; }
+});
+
+test('safari_wait_for_user requires interactive UI, bypasses action permissions, and wires ctx.ui.confirm', async () => {
+  const { tools } = setup();
+  const waitTool = tools.get('safari_wait_for_user');
+  const args = { targetId: 'page-1', epoch: 'one', message: 'Please sign in.', timeoutMs: 12000 };
+  const original = Safari.prototype.waitForUser;
+  let calls = 0;
+  Safari.prototype.waitForUser = async (_t, msg, prompt, timeoutMs, signal) => {
+    calls++;
+    assert.equal(msg, 'Please sign in.');
+    assert.equal(timeoutMs, 12000);
+    const confirmed = await prompt({ title: 'Title', message: 'Body', timeoutMs: 12000, signal: signal ?? new AbortController().signal });
+    return { targetId: 'page-1', epoch: 'one', status: confirmed ? 'completed' : 'cancelled', tabOpen: true, url: 'https://example.com/', tabsCount: 1, note: 'ok' };
+  };
+  try {
+    // Noninteractive contexts fail closed before touching Safari.
+    for (const ctx of [context('print'), context('json'), { mode: 'tui', hasUI: false, ui: { confirm: async () => true } }, undefined]) {
+      await assert.rejects(waitTool.execute('id', args, undefined, undefined, ctx), /interactive Pi UI/);
+    }
+    assert.equal(calls, 0);
+    // Interactive TUI and dialog-capable RPC contexts succeed without /safari-permissions allow.
+    for (const mode of ['tui', 'rpc']) {
+      let captured: any;
+      const uiCtx = {
+        mode, hasUI: true,
+        ui: {
+          confirm: async (title: string, message: string, opts: any) => { captured = { title, message, opts }; return true; },
+          notify() {},
+        },
+      };
+      const out = await waitTool.execute('id', args, undefined, undefined, uiCtx);
+      assert.match(JSON.stringify(out), /completed/);
+      assert.equal(captured.title, 'Title');
+      assert.equal(captured.message, 'Body');
+      assert.equal(captured.opts.timeout, 12000);
+    }
+    const ctxAbort = new AbortController(); ctxAbort.abort();
+    let sawAborted = false;
+    await waitTool.execute('id', args, undefined, undefined, {
+      mode: 'tui', hasUI: true, signal: ctxAbort.signal,
+      ui: { confirm: async (_t: string, _m: string, opts: any) => { sawAborted = opts.signal.aborted; return false; }, notify() {} },
+    });
+    assert.equal(sawAborted, true);
+    assert.equal(calls, 3);
+  } finally { Safari.prototype.waitForUser = original; }
 });

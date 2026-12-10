@@ -443,3 +443,115 @@ test('upload script requires one enabled file input, decodes bytes, and posts th
   const second = join(dir, 'more.txt'); writeFileSync(second, 'again');
   await assert.rejects(vm.runInNewContext(uploadJS('input#f', 'https://example.com/', [file, second]), context), /only one file/);
 });
+
+test('waitForUser validates message, timeout and prompter before transport calls', () => {
+  const b = new Browser(), s = new Safari(b);
+  const okPrompt = async () => true;
+  for (const bad of ['', '   ', 'x'.repeat(501), 'bad\u001b[31mred', 'bad\u0000null', 42 as any]) {
+    assert.throws(() => s.waitForUser(target, bad, okPrompt), /message/);
+  }
+  for (const ms of [0, 999, 600001, 1500.5, '5000' as any]) {
+    assert.throws(() => s.waitForUser(target, 'Sign in', okPrompt, ms), /timeoutMs/);
+  }
+  assert.throws(() => s.waitForUser(target, 'Sign in', undefined as any), /interactive Pi UI/);
+  assert.equal(b.calls.length, 0);
+});
+
+test('waitForUser selects tab, holds transport, sanitizes display, clears snapshot cache and reports post-interaction state', async () => {
+  let held = 0, released = 0;
+  const b = new Browser();
+  (b as any).hold = () => { held++; return () => { released++; }; };
+  b.tabs = [{ handle: 'page-1', url: 'https://accounts.example/login', title: 'Sign\x1b[31m In\nNow' } as any];
+  const s = new Safari(b); // default authorize throws: proves waitForUser needs no mutation approval
+  // Seed snapshot cache to verify waitForUser clears stale observations.
+  (s as any).observed.set('page-1', { epoch: 'session-1', url: 'https://accounts.example/login', text: 'old snapshot' });
+  assert.ok(s.permissionContext(target, 'https://accounts.example/login'));
+  let seenPrompt: any;
+  const out = await s.waitForUser(target, 'Please sign in\nand finish 2FA.', async prompt => {
+    seenPrompt = prompt;
+    assert.equal(held, 1);
+    assert.equal(released, 0);
+    // Simulate user navigating during manual login and opening a second tab.
+    b.tabs = [
+      { handle: 'page-1', url: 'https://app.example/dashboard', title: 'Dashboard' } as any,
+      { handle: 'page-2', url: 'https://help.example/' } as any,
+    ];
+    return true;
+  }, 10000);
+  assert.equal(held, 1);
+  assert.equal(released, 1);
+  assert.equal(seenPrompt.title, 'Safari: user interaction requested');
+  assert.match(seenPrompt.message, /Please sign in\nand finish 2FA\./);
+  assert.match(seenPrompt.message, /Tab URL: https:\/\/accounts\.example\/login/);
+  assert.match(seenPrompt.message, /Tab title: Sign \[31m In Now/);
+  assert.equal(seenPrompt.message.includes('\x1b'), false);
+  assert.equal(seenPrompt.timeoutMs, 10000);
+  assert.equal(out.status, 'completed');
+  assert.equal(out.tabOpen, true);
+  assert.equal(out.url, 'https://app.example/dashboard');
+  assert.equal(out.title, 'Dashboard');
+  assert.equal(out.previousUrl, 'https://accounts.example/login');
+  assert.equal(out.tabsCount, 2);
+  assert.equal(s.permissionContext(target, 'https://accounts.example/login'), undefined);
+  // Uses only driver-level list_tabs/switch_tab so modal dialogs cannot hang it.
+  assert.deepEqual(b.calls.map(c => c.name), ['list_tabs', 'switch_tab', 'list_tabs']);
+});
+
+test('waitForUser handles declined prompts, closed tabs, cancellation, session close, disconnect and timeout', async () => {
+  // User declines (chooses No)
+  const b1 = new Browser();
+  const declined = await new Safari(b1).waitForUser(target, 'Review checkout', async () => false, 10000);
+  assert.equal(declined.status, 'cancelled');
+  assert.equal(declined.tabOpen, true);
+  assert.equal(declined.url, 'https://example.com/');
+
+  // User closes the tab while interacting
+  const b2 = new Browser();
+  const closed = await new Safari(b2).waitForUser(target, 'Finish OAuth popup', async () => { b2.tabs = []; return true; }, 10000);
+  assert.equal(closed.status, 'completed');
+  assert.equal(closed.tabOpen, false);
+  assert.equal(closed.url, undefined);
+  assert.equal(closed.tabsCount, 0);
+
+  // Pre-aborted and mid-wait cancellation release transport hold
+  const b3 = new Browser();
+  let holds3 = 0, releases3 = 0;
+  (b3 as any).hold = () => { holds3++; return () => { releases3++; }; };
+  await assert.rejects(new Safari(b3).waitForUser(target, 'Sign in', async () => true, 10000, AbortSignal.abort()), /cancelled/);
+  assert.equal(b3.calls.length, 0);
+  const ac = new AbortController();
+  const pendingCancel = new Safari(b3).waitForUser(target, 'Sign in', prompt => new Promise(resolve => {
+    prompt.signal.addEventListener('abort', () => resolve(false), { once: true });
+  }), 10000, ac.signal);
+  setTimeout(() => ac.abort(), 15);
+  await assert.rejects(pendingCancel, /cancelled/);
+  assert.equal(holds3, 1); assert.equal(releases3, 1);
+
+  // Session close mid-wait aborts immediately even if prompter ignores signal
+  const b4 = new Browser(), s4 = new Safari(b4);
+  let promptSignalAborted = false;
+  let promptStarted!: () => void;
+  const started = new Promise<void>(r => { promptStarted = r; });
+  const pendingSession = s4.waitForUser(target, 'Sign in', prompt => {
+    prompt.signal.addEventListener('abort', () => { promptSignalAborted = true; }, { once: true });
+    promptStarted();
+    return new Promise<boolean>(() => {}); // intentionally never resolves
+  }, 10000);
+  await started;
+  s4.close();
+  await assert.rejects(pendingSession, /session changed/);
+  assert.equal(promptSignalAborted, true);
+
+  // Transport disconnect mid-wait fails closed
+  const b5 = new Browser();
+  await assert.rejects(new Safari(b5).waitForUser(target, 'Sign in', async () => { b5.epoch = 'session-2'; return true; }, 10000), /connection changed/);
+
+  // Timeout aborts wait and rejects cleanly
+  const b6 = new Browser();
+  let timedOutSignal = false;
+  await assert.rejects(new Safari(b6).waitForUser(target, 'Sign in', prompt => {
+    prompt.signal.addEventListener('abort', () => { timedOutSignal = true; }, { once: true });
+    return new Promise<boolean>(() => {});
+  }, 1000), /timed out/);
+  assert.equal(timedOutSignal, true);
+});

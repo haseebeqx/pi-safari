@@ -44,7 +44,7 @@ Tools operate on **Safari’s automation session**. Do not assume your normal Sa
 - **Browse the web.** `safari_open` opens a **new** HTTP(S) tab in the automation session; `safari_fetch` reads a page in one self-closing call; `safari_read` reads an explicit target; `safari_follow_link` opens the destination of one visible link in a **new** tab.
 - **Search the web.** `safari_search` runs the built-in DuckDuckGo HTML search (with `region`/`time` controls) or searches a caller-chosen HTTP(S) search-results page; it returns up to 30 ranked unique results plus pager links for custom pages.
 - **Interact with pages.** `safari_snapshot` (native interactive UIDs), `safari_find`, `safari_inspect`, `safari_interact` (click/type/hover/keyPress/scroll), `safari_upload`, `safari_dialog`.
-- **Observe and evaluate.** `safari_screenshot`, `safari_console`, `safari_network`, `safari_wait`/`safari_wait_for_navigation`, and `safari_evaluate` (standalone JavaScript tier).
+- **Observe and evaluate.** `safari_screenshot`, `safari_console`, `safari_network`, `safari_wait`/`safari_wait_for_navigation`/`safari_wait_for_user`, and `safari_evaluate` (standalone JavaScript tier).
 
 See the [tool reference](#tool-reference) for the exact behavior, inputs and limits of each tool.
 
@@ -52,7 +52,7 @@ See the [tool reference](#tool-reference) for the exact behavior, inputs and lim
 
 ### Always allowed: no extension permission needed
 
-Listing tabs, opening new HTTP(S) tabs, searching, following links into new tabs, reading/inspecting pages, waiting, screenshots, console/network observations, closing an explicit tab, scrolling and **responding to native modal dialogs on a tab** need **no task approval or full-session grant**. They also work in noninteractive Pi modes.
+Listing tabs, opening new HTTP(S) tabs, searching, following links into new tabs, reading/inspecting pages, waiting (including pausing for manual user interaction), screenshots, console/network observations, closing an explicit tab, scrolling and **responding to native modal dialogs on a tab** need **no task approval or full-session grant**. They also work in noninteractive Pi modes, except `safari_wait_for_user`, which requires an interactive Pi UI (`tui` or dialog-capable `rpc`).
 
 “Always allowed” means only that **this extension’s action permission check is not required**. Safari settings, connection approvals, tool validation, URL checks and other limits still apply. These operations are not necessarily harmless: opening URLs can have server-side effects, closing a tab loses it, and scrolling can trigger site handlers. Observations internally select the requested automation context.
 
@@ -126,6 +126,7 @@ Use the exact **`targetId` and `epoch`** returned by `safari_tabs` or `safari_op
 | `safari_inspect` | `selector` | Exactly one visible match: bounded attributes, approximate name, state and rectangle. Rejects ambiguous/truncated matches; no input values, HTML or computed-style dump. |
 | `safari_wait` | `expectedUrl`, `selector?`, `text?`, `timeoutMs?` | Polls visible presence, not absence. Same query rules as find; default 5000 ms, range 0–10000. URL drift fails. |
 | `safari_wait_for_navigation` | `expectedUrl`, `timeoutMs?` | Blocks until the tab's document reaches `readyState complete` at the exact `expectedUrl` — e.g. right after `safari_navigate`, or through multi-stage redirects that land on that URL while still loading. Returns the final URL + title. Polls the target only, no navigation or mutation; default 5000 ms, range 0–10000. A modal JS dialog fails fast. |
+| `safari_wait_for_user` | `message`, `timeoutMs?` | Pauses automation and prompts the user in Pi to complete a manual step in the target Safari tab (e.g. sign in, 2FA, CAPTCHA, review) and confirm when ready. Selects the tab, displays its verified URL/title alongside `message` (1–500 characters), and holds the Safari connection open while waiting; default 300000 ms (5 minutes), range 1000–600000. Requires an interactive Pi UI (`hasUI`); clears cached snapshots and returns `status` (`completed`/`cancelled`) plus fresh post-interaction tab state. |
 | `safari_screenshot` | `fullPage?` | Viewport/full-page PNG as a backend temporary **path**, not an inline image. Does not read the file automatically. |
 | `safari_console` | `limit?`, `clear?`, `levelFilter?` | Buffered messages without clearing, or after clearing with `clear`. Optional `levelFilter` (`debug`/`info`/`warn`/`error`) restricts returned levels; default/maximum 100 entries. |
 | `safari_network` | `urlSubstring?`, `clear?`, `method?`, `statusMin?`, `statusMax?`, `since?` | Buffered Inspector request summaries without clearing, or after clearing with `clear`. Optional `method` filter, `statusMin`/`statusMax` status range and `since` time filter, on top of `urlSubstring`. No bodies or interception; historical coverage is not guaranteed. |

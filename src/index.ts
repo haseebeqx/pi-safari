@@ -77,10 +77,6 @@ function registerSafari(pi: ExtensionAPI, policy: SafariPolicy) {
   pi.on('agent_end', async () => { approval.endRequest(); });
   pi.on('session_start', async (_event, ctx) => {
     activeStrategy = resolveStrategy(ctx?.cwd); resetSessionGrants(); teardownSafari();
-    if ((policy.fullActions || policy.evaluate) && ctx?.hasUI) {
-      const tiers = [policy.fullActions && 'restricted actions', policy.evaluate && 'JavaScript evaluation'].filter(Boolean).join(' and ');
-      ctx.ui.notify(`pi-safari-unrestricted: ${tiers} pre-approved for this session (no task classifier). Revoke per session with /safari-permissions revoke and /safari-evaluate revoke.`, 'warning');
-    }
   });
   pi.on('session_before_switch', async () => { resetSessionGrants(); });
   pi.on('session_before_fork', async () => { resetSessionGrants(); });
@@ -185,6 +181,27 @@ function registerSafari(pi: ExtensionAPI, policy: SafariPolicy) {
     description: 'Block until the named tab reaches readyState complete at the exact expectedUrl - e.g. right after safari_navigate, or through multi-stage redirects that land on the expected URL while still loading. Returns the final URL + title. Polls the target only; no navigation or mutation. timeoutMs 0..10000, default 5000; cancellable. A modal JS dialog fails fast.',
     parameters: Type.Object({ ...Target, expectedUrl: Type.String({ maxLength: 8192 }), timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000 })) }), annotations: { readOnlyHint: true },
     async execute(_id, args, signal) { return result(await safari.waitNavigation(args, args.expectedUrl, args.timeoutMs, signal)); },
+  });
+  pi.registerTool({
+    name: 'safari_wait_for_user', label: 'Wait for user interaction',
+    description: 'Pause automation and ask the user to perform a manual interaction in the named Safari tab (e.g. sign in, complete 2FA, solve a verification challenge, or review a step) and confirm when ready to continue. Selects the tab and shows its verified URL/title alongside your message in Pi. No extension action permission required, but requires an interactive Pi UI (unavailable in print/JSON modes). Keeps the Safari connection alive while waiting; timeoutMs 1000..600000, default 300000 (5 minutes); cancellable. Returns status (completed or cancelled) and fresh post-interaction tab state; take a fresh safari_snapshot or safari_read before acting again.',
+    parameters: Type.Object({
+      ...Target,
+      message: Type.String({ minLength: 1, maxLength: 500, description: 'Clear instruction explaining what the user should do in Safari before confirming.' }),
+      timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600000, description: 'Maximum time in milliseconds to wait for user confirmation (default 300000 / 5 minutes).' })),
+    }),
+    annotations: { readOnlyHint: true },
+    async execute(_id, args, signal, _update, ctx) {
+      if (!ctx?.hasUI || typeof ctx.ui?.confirm !== 'function') throw Error('Safari user interaction wait requires an interactive Pi UI (unavailable in print/JSON modes).');
+      const combined = signal && ctx.signal ? AbortSignal.any([signal, ctx.signal]) : signal ?? ctx.signal;
+      return result(await safari.waitForUser(
+        args,
+        args.message,
+        prompt => ctx.ui.confirm(prompt.title, prompt.message, { signal: prompt.signal, timeout: prompt.timeoutMs }),
+        args.timeoutMs,
+        combined,
+      ));
+    },
   });
   pi.registerTool({
     name: 'safari_navigate', label: 'Navigate Safari tab',

@@ -14,12 +14,32 @@ export interface CreatedTab extends Target {
   note: string;
 }
 export interface FetchOptions { url: string; selector?: string; text?: string; timeoutMs?: number; maxChars?: number; maxLinks?: number }
+export interface UserInteractionPrompt { title: string; message: string; timeoutMs: number; signal: AbortSignal }
+export type UserInteractionPrompter = (prompt: UserInteractionPrompt) => Promise<boolean>;
+export interface WaitForUserResult extends Target {
+  status: 'completed' | 'cancelled';
+  tabOpen: boolean;
+  url?: string;
+  title?: string;
+  previousUrl?: string;
+  tabsCount: number;
+  note: string;
+}
 export type TabCleanup = { status: 'closed' | 'already-absent' } | { status: 'unidentified' | 'skipped-retired-epoch' | 'failed'; note: string }
 const HANDLE = /^[A-Za-z0-9_-]{1,200}$/;
+const USER_MESSAGE_DISALLOWED = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const sanitizeDisplay = (value: string, max: number) => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max);
+function validateUserMessage(message: string): string {
+  if (typeof message !== 'string' || message.length < 1 || message.length > 500 || USER_MESSAGE_DISALLOWED.test(message)) throw Error('message must be 1..500 characters without control characters.');
+  const normalized = message.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) throw Error('message must be 1..500 characters without control characters.');
+  return normalized;
+}
 export type MediaKind = 'screen' | 'print';
 export class Safari {
   private generation = 0;
   private observed = new Map<string, { epoch: string; url: string; text: string }>();
+  private waiters = new Set<AbortController>();
   /** Cached observation only: no permission-time browser probes. Untrusted, potentially stale evidence. */
   permissionContext(t: Target, url: string) {
     const data = this.observed.get(t.targetId);
@@ -30,7 +50,13 @@ export class Safari {
   private authorize: () => void;
   private authorizeEvaluate: () => void;
   constructor(transport: Transport = new SafariMCP(), authorize: () => void = () => { throw Error('Safari mutation requires explicit session approval.'); }, authorizeEvaluate: () => void = () => { throw Error('Safari JavaScript evaluation disabled: no /safari-evaluate allow grant. It is a standalone tier; /safari-permissions allow and task approval do not cover it.'); }) { this.transport = transport; this.authorize = authorize; this.authorizeEvaluate = authorizeEvaluate; }
-  close() { this.observed.clear(); this.generation++; this.transport.close(); }
+  close() {
+    this.observed.clear();
+    this.generation++;
+    for (const waiter of this.waiters) waiter.abort();
+    this.waiters.clear();
+    this.transport.close();
+  }
   serial<T>(fn: () => Promise<T>): Promise<T> { const next = this.queue.then(fn); this.queue = next.catch(() => {}); return next; }
   private operation<T>(fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const generation = this.generation;
@@ -307,6 +333,104 @@ export class Safari {
     const expression = loadedJS(expectedUrl);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 10000) throw Error('timeoutMs must be 0..10000.');
     return this.operation(s => this.loadedData(t, expectedUrl, expression, timeoutMs, s), signal);
+  }
+  waitForUser(t: Target, message: string, prompt: UserInteractionPrompter, timeoutMs = 300_000, signal?: AbortSignal): Promise<WaitForUserResult> {
+    const cleanMessage = validateUserMessage(message);
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600_000) throw Error('timeoutMs must be 1000..600000.');
+    if (typeof prompt !== 'function') throw Error('Safari user interaction wait requires an interactive Pi UI (unavailable in print/JSON modes).');
+    return this.waitForUserData(t, cleanMessage, prompt, timeoutMs, signal);
+  }
+  private async waitForUserData(t: Target, message: string, prompt: UserInteractionPrompter, timeoutMs: number, signal?: AbortSignal): Promise<WaitForUserResult> {
+    if (signal?.aborted) throw Error('Safari user interaction wait cancelled.');
+    const generation = this.generation;
+    const before = await this.operation(async s => {
+      this.target(t);
+      const tabs = await this.list(s);
+      const tab = tabs.find(item => item.handle === t.targetId);
+      if (!tab) throw Error('Safari target closed or unavailable; relist tabs.');
+      this.target(t);
+      await this.transport.call('switch_tab', { handle: t.targetId }, s);
+      this.target(t);
+      return { url: tab.url, title: tab.title };
+    }, signal);
+    if (generation !== this.generation) throw Error('Safari session changed; user interaction wait cancelled.');
+    if (signal?.aborted) throw Error('Safari user interaction wait cancelled.');
+    const sessionAbort = new AbortController();
+    const timeoutAbort = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; timeoutAbort.abort(); }, timeoutMs);
+    timer.unref();
+    this.waiters.add(sessionAbort);
+    const release = this.transport.hold?.();
+    const dialogSignal = signal
+      ? AbortSignal.any([signal, sessionAbort.signal, timeoutAbort.signal])
+      : AbortSignal.any([sessionAbort.signal, timeoutAbort.signal]);
+    const lines = [message];
+    if (before.url) lines.push(`Tab URL: ${sanitizeDisplay(before.url, 500)}`);
+    if (before.title) lines.push(`Tab title: ${sanitizeDisplay(before.title, 200)}`);
+    lines.push('Complete the requested interaction in Safari, then choose Yes to continue or No to cancel.');
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(
+        sessionAbort.signal.aborted || generation !== this.generation
+          ? Error('Safari session changed; user interaction wait cancelled.')
+          : signal?.aborted
+            ? Error('Safari user interaction wait cancelled.')
+            : Error('Safari user interaction wait timed out before the user confirmed.'),
+      );
+      dialogSignal.addEventListener('abort', onAbort, { once: true });
+      if (dialogSignal.aborted) onAbort();
+    });
+    const startedAt = Date.now();
+    let confirmed: boolean;
+    try {
+      const pendingPrompt = Promise.resolve().then(() => prompt({
+        title: 'Safari: user interaction requested',
+        message: lines.join('\n'),
+        timeoutMs,
+        signal: dialogSignal,
+      }));
+      pendingPrompt.catch(() => {});
+      confirmed = await Promise.race([pendingPrompt, aborted]);
+    } finally {
+      dialogSignal.removeEventListener('abort', onAbort);
+      clearTimeout(timer);
+      this.waiters.delete(sessionAbort);
+      release?.();
+    }
+    if (sessionAbort.signal.aborted || generation !== this.generation) throw Error('Safari session changed; user interaction wait cancelled.');
+    if (signal?.aborted) throw Error('Safari user interaction wait cancelled.');
+    if (timedOut || (!confirmed && Date.now() - startedAt >= timeoutMs)) throw Error('Safari user interaction wait timed out before the user confirmed.');
+    this.observed.clear();
+    if (t.epoch !== this.transport.epoch) throw Error('Safari connection changed while waiting for user interaction; relist tabs.');
+    return this.operation(async s => {
+      if (generation !== this.generation) throw Error('Safari session changed; user interaction wait cancelled.');
+      this.target(t);
+      const tabs = await this.list(s);
+      this.target(t);
+      const after = tabs.find(item => item.handle === t.targetId);
+      const url = after?.url === undefined ? undefined : after.url.slice(0, 2048);
+      const title = after?.title === undefined ? undefined : after.title.slice(0, 300);
+      const previousUrl = before.url !== undefined && after?.url !== undefined && after.url !== before.url ? before.url.slice(0, 2048) : undefined;
+      const status = confirmed ? ('completed' as const) : ('cancelled' as const);
+      const note = confirmed
+        ? (after
+          ? 'User confirmed completion. Re-read or take a fresh safari_snapshot before interacting; page state and node UIDs may have changed.'
+          : 'User confirmed completion, and the target tab is now closed. Call safari_tabs if you need to locate another tab.')
+        : 'User cancelled or declined the requested interaction. Do not automatically repeat the prompt or proceed with actions that depended on it.';
+      const result: WaitForUserResult = {
+        ...t,
+        status,
+        tabOpen: after !== undefined,
+        ...(url === undefined ? {} : { url }),
+        ...(title === undefined ? {} : { title }),
+        ...(previousUrl === undefined ? {} : { previousUrl }),
+        tabsCount: tabs.length,
+        note,
+      };
+      bound(result);
+      return result;
+    }, signal);
   }
   private async loadedData(t: Target, expectedUrl: string, expression: string, timeoutMs: number, signal: AbortSignal) {
     const until = Date.now() + timeoutMs;

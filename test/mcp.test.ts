@@ -142,3 +142,21 @@ test('last-moment mutation guard blocks dispatch after startup without breaking 
     assert.equal(d.children.length, 1);
   } finally { m.close(); }
 });
+
+test('hold suppresses idle teardown until all holds release and re-arms idle timer afterward', async () => {
+  const d = driver(), m = new SafariMCP({ spawn: d.fake, platform: 'darwin', idleTimeout: 25 });
+  try {
+    await m.call('list_tabs', {});
+    const releaseA = m.hold();
+    const releaseB = m.hold();
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(d.children[0].killed, false);
+    releaseA();
+    releaseA(); // idempotent: second call must not decrement past remaining hold
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(d.children[0].killed, false);
+    releaseB();
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(d.children[0].killed, true);
+  } finally { m.close(); }
+});

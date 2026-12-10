@@ -8,6 +8,8 @@ export interface Transport {
   readonly epoch: string;
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal, beforeSend?: () => void): Promise<ToolReply>;
   close(): void;
+  /** Suppress the idle teardown timer while a caller waits externally (e.g. for user interaction). Returns an idempotent release function. */
+  hold?(): () => void;
 }
 const REQUIRED = ['list_tabs', 'create_tab', 'switch_tab', 'evaluate_javascript', 'page_info', 'close_tab'];
 export class SafariMCP implements Transport {
@@ -19,13 +21,31 @@ export class SafariMCP implements Transport {
   private buffer = Buffer.alloc(0);
   private pending = new Map<number, { resolve: (value: any) => void; reject: (e: Error) => void }>();
   private idle?: NodeJS.Timeout;
+  private holds = 0;
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(privateOptions: { spawn?: typeof spawn; platform?: string; timeout?: number } = {}) { this.options = privateOptions; }
-  private options: { spawn?: typeof spawn; platform?: string; timeout?: number };
+  constructor(privateOptions: { spawn?: typeof spawn; platform?: string; timeout?: number; idleTimeout?: number } = {}) { this.options = privateOptions; }
+  private options: { spawn?: typeof spawn; platform?: string; timeout?: number; idleTimeout?: number };
+  private armIdle() {
+    clearTimeout(this.idle);
+    if (!this.child || this.holds > 0 || this.pending.size > 0) { this.idle = undefined; return; }
+    this.idle = setTimeout(() => this.close(), this.options.idleTimeout ?? 5 * 60_000);
+    this.idle.unref();
+  }
+  hold(): () => void {
+    this.holds++;
+    clearTimeout(this.idle); this.idle = undefined;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.holds = Math.max(0, this.holds - 1);
+      this.armIdle();
+    };
+  }
   private stop(error = Error('Safari connection closed; relist tabs. Inspect tabs before retrying an open.')) {
     const child = this.child; this.child = undefined; this.starting = undefined;
     this.supported.clear();
-    clearTimeout(this.idle); this.buffer = Buffer.alloc(0); this.epoch = randomUUID();
+    clearTimeout(this.idle); this.idle = undefined; this.buffer = Buffer.alloc(0); this.epoch = randomUUID();
     for (const p of this.pending.values()) p.reject(error); this.pending.clear();
     child?.kill('SIGTERM');
   }
@@ -105,7 +125,7 @@ export class SafariMCP implements Transport {
         return reply as ToolReply;
       } finally {
         clearTimeout(timer); signal?.removeEventListener('abort', abort);
-        this.idle = setTimeout(() => this.close(), 5 * 60_000); this.idle.unref();
+        this.armIdle();
       }
     });
     this.queue = next.catch(() => {}); return next;
